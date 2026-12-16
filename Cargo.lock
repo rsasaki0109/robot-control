@@ -1392,6 +1392,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "robo-control-web"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "robo-control",
+]
+
+[[package]]
 name = "robo-planning"
 version = "0.1.0"
 source = "git+https://github.com/rsasaki0109/robot-planning?branch=main#4a57604ac8b4413d289d72ed07d6ec9049fded1d"

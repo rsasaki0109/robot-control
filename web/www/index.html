@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>robo-control playground</title>
+<meta name="description" content="Play with robot controllers in the browser: cart-pole, drone, arm and AMR, simulated by robo-control compiled to WebAssembly.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>robo-control <span>playground</span></h1>
+    <p>Rust の制御則とシミュレータを WebAssembly でそのまま動かしています。クリック・ドラッグ・キー操作でロボットにちょっかいを出して、制御則の違いを体感してください。</p>
+  </div>
+  <a class="gh" href="https://github.com/rsasaki0109/robot-control">GitHub ↗</a>
+</header>
+
+<nav id="tabs" role="tablist">
+  <button role="tab" data-tab="cartpole" aria-selected="true">倒立振子 <small>Cart-pole</small></button>
+  <button role="tab" data-tab="drone" aria-selected="false">ドローン <small>Quadrotor</small></button>
+  <button role="tab" data-tab="arm" aria-selected="false">アーム <small>3-link arm</small></button>
+  <button role="tab" data-tab="amr" aria-selected="false">AMR <small>Diff-drive</small></button>
+</nav>
+
+<main>
+  <section class="stage">
+    <canvas id="view" width="960" height="560" tabindex="0" aria-label="simulation view"></canvas>
+    <div id="hint" class="hint"></div>
+    <div id="loading" class="loading">Loading WebAssembly…</div>
+  </section>
+
+  <aside class="panel">
+    <!-- cart-pole -->
+    <div class="pane" data-pane="cartpole">
+      <h2>倒立振子 <small>Cart-pole</small></h2>
+      <label>制御則 / Controller</label>
+      <div class="seg" id="cp-mode">
+        <button data-v="0" class="on">Swing-up + LQR</button>
+        <button data-v="1">LQR only</button>
+        <button data-v="2">手動 Manual</button>
+      </div>
+      <div class="btns">
+        <button id="cp-down">↓ ぶら下げて開始</button>
+        <button id="cp-up">↑ 倒立から開始</button>
+        <button id="cp-kick">💥 振り子を叩く</button>
+      </div>
+      <p class="help">← → キー（または下のボタン長押し）で台車を押せます。手動モードでは自分の力だけで倒立させてみましょう。</p>
+      <div class="btns hold">
+        <button data-push="-1">◀ 押す</button>
+        <button data-push="1">押す ▶</button>
+      </div>
+      <dl class="stats" id="cp-stats"></dl>
+      <p class="note">Energy shaping (Åström–Furuta) で振り上げ、|θ| &lt; 0.35 rad で LQR に切替。LQR only は真下からは起き上がれません。</p>
+    </div>
+
+    <!-- drone -->
+    <div class="pane" data-pane="drone" hidden>
+      <h2>ドローン <small>Planar quadrotor</small></h2>
+      <label>制御則 / Controller</label>
+      <div class="seg" id="dr-mode">
+        <button data-v="0" class="on">Cascaded PID</button>
+        <button data-v="1">LQR</button>
+        <button data-v="2">LTV-MPC</button>
+      </div>
+      <label for="dr-wind">定常風 / Steady wind <output id="dr-wind-v">0.0 N</output></label>
+      <input type="range" id="dr-wind" min="-4" max="4" step="0.1" value="0">
+      <div class="btns">
+        <button id="dr-gust-l">🌬 ← 突風</button>
+        <button id="dr-gust-r">突風 → 🌬</button>
+        <button id="dr-reset">リセット</button>
+      </div>
+      <p class="help">画面をクリック（ドラッグ）した位置へ飛びます。MPC では予測軌道（点線）も表示。</p>
+      <dl class="stats" id="dr-stats"></dl>
+      <p class="note">左右2ロータの推力 [0, 12] N。目標は速度・加速度制限付きの参照フィルタで平滑化し、微分平坦性からフィードフォワードを作っています。</p>
+    </div>
+
+    <!-- arm -->
+    <div class="pane" data-pane="arm" hidden>
+      <h2>アーム <small>3-link planar arm</small></h2>
+      <label>制御則 / Controller</label>
+      <div class="seg" id="arm-mode">
+        <button data-v="0">PD</button>
+        <button data-v="1">PD + 重力補償</button>
+        <button data-v="2" class="on">Computed torque</button>
+      </div>
+      <label for="arm-payload">未知のペイロード / Unknown payload <output id="arm-payload-v">0.0 kg</output></label>
+      <input type="range" id="arm-payload" min="0" max="6" step="0.1" value="0">
+      <div class="btns">
+        <button id="arm-reset">リセット</button>
+      </div>
+      <p class="help">クリックした点へ手先を動かします（逆運動学 → 関節空間の台形軌道）。ペイロードは制御器のモデルに入っていないので、モデル誤差への強さを比べられます。</p>
+      <dl class="stats" id="arm-stats"></dl>
+      <p class="note">トルク上限 120 / 60 / 25 N·m。バーは各関節トルクの使用率です。</p>
+    </div>
+
+    <!-- AMR -->
+    <div class="pane" data-pane="amr" hidden>
+      <h2>AMR <small>Differential drive</small></h2>
+      <label>制御則 / Controller</label>
+      <div class="seg" id="amr-mode">
+        <button data-v="0" class="on">Pure pursuit</button>
+        <button data-v="1">Kanayama</button>
+        <button data-v="2">LQR</button>
+        <button data-v="3">LTV-MPC</button>
+      </div>
+      <label for="amr-v">最高速度 / Max speed <output id="amr-v-v">1.2 m/s</output></label>
+      <input type="range" id="amr-v" min="0.3" max="1.5" step="0.1" value="1.2">
+      <div class="btns">
+        <button id="amr-retry">↻ 同じ経路で再走</button>
+        <button id="amr-reset">リセット</button>
+      </div>
+      <p class="help">ドラッグで経路を描くと、ロボットの現在位置からスプライン＋速度プロファイルを生成して追従します。急カーブや折り返しで制御則の差が出ます。</p>
+      <dl class="stats" id="amr-stats"></dl>
+      <p class="note">ユニサイクル（速度・角速度に一次遅れ）。灰色＝参照経路、オレンジ点＝その時刻の参照位置。</p>
+    </div>
+
+    <div class="speed">
+      <label for="speed">再生速度 / Sim speed <output id="speed-v">1.0×</output></label>
+      <input type="range" id="speed" min="0.25" max="2" step="0.25" value="1">
+      <button id="pause">⏸ 一時停止</button>
+    </div>
+  </aside>
+</main>
+
+<footer>
+  Built from <a href="https://github.com/rsasaki0109/robot-control">rsasaki0109/robot-control</a> — <code>web/</code> crate compiled to <code>wasm32-unknown-unknown</code>. MIT OR Apache-2.0.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

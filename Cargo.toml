@@ -21,6 +21,6 @@ opt-level = 1
 opt-level = 2
 
 [workspace]
-members = [".", "rne"]
+members = [".", "rne", "web"]
 # `cargo test` at the root stays light; the RNE bridge builds with `-p robo-control-rne`.
 default-members = ["."]
