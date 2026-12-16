@@ -10,6 +10,21 @@ cart-pole. Reference paths come from
 
 ![3D replay of Go2 walking past a person with holonomic MPPI on Robot Native Engine](docs/media/hero.gif)
 
+**▶ [Play in the browser](https://rsasaki0109.github.io/robot-control/)** — cart-pole, drone, arm and
+AMR sandboxes running these controllers live as WebAssembly. Push the cart, drag the drone's
+target, add an unknown payload to the arm or draw a path for the AMR, and switch control laws
+while they run.
+（ブラウザで遊べるデモ：台車を押す・ドローンの目標をドラッグ・アームに未知の荷物・AMR の経路を手描き、
+制御則を切り替えて違いを体感できます）
+
+```bash
+# run the playground locally
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p robo-control-web
+cp target/wasm32-unknown-unknown/release/robo_control_web.wasm web/www/
+python3 -m http.server -d web/www 8000   # open http://localhost:8000
+```
+
 | Go2 climbing five steps | Go2 crossing terraced ground |
 |:---:|:---:|
 | ![3D replay of Go2 climbing five steps on RNE](docs/media/hero_go2_stairs.gif) | ![3D replay of Go2 crossing terraced terrain on RNE](docs/media/hero_go2_terrain.gif) |
