@@ -13,9 +13,11 @@ cart-pole. Reference paths come from
 **▶ [Play in the browser](https://rsasaki0109.github.io/robot-control/)** — cart-pole, drone, arm and
 AMR sandboxes running these controllers live as WebAssembly. Push the cart, drag the drone's
 target, add an unknown payload to the arm or draw a path for the AMR, and switch control laws
-while they run.
+while they run. **Compare mode** runs two controllers side by side under identical inputs and
+scores them (RMS error, time to goal, effort); [`#drone-vs`](https://rsasaki0109.github.io/robot-control/#drone-vs)
+opens it directly.
 （ブラウザで遊べるデモ：台車を押す・ドローンの目標をドラッグ・アームに未知の荷物・AMR の経路を手描き、
-制御則を切り替えて違いを体感できます）
+制御則を切り替えて違いを体感できます。比較モードでは2つの制御則を同じ条件で並走させてスコアを比べられます）
 
 ```bash
 # run the playground locally
