@@ -35,15 +35,31 @@ use std::cell::RefCell;
 
 /// Length of the shared exchange buffer.
 pub const IO_LEN: usize = 8192;
+/// Independent copies of each sandbox, so two controllers can run side by side
+/// under identical inputs. Every export takes the copy's index first.
+pub const SLOTS: usize = 2;
 /// Longest frame the simulators integrate in one call [s] (keeps tab switches calm).
 const MAX_FRAME_S: f64 = 1.0 / 20.0;
 
 thread_local! {
     static IO: RefCell<Vec<f64>> = RefCell::new(vec![0.0; IO_LEN]);
-    static CP: RefCell<CartPoleSim> = RefCell::new(CartPoleSim::new(0));
-    static DR: RefCell<DroneSim> = RefCell::new(DroneSim::new());
-    static ARM: RefCell<ArmSim> = RefCell::new(ArmSim::new());
-    static AMR: RefCell<AmrSim> = RefCell::new(AmrSim::new());
+    static CP: RefCell<Vec<CartPoleSim>> = RefCell::new((0..SLOTS).map(|_| CartPoleSim::new(0)).collect());
+    static DR: RefCell<Vec<DroneSim>> = RefCell::new((0..SLOTS).map(|_| DroneSim::new()).collect());
+    static ARM: RefCell<Vec<ArmSim>> = RefCell::new((0..SLOTS).map(|_| ArmSim::new()).collect());
+    static AMR: RefCell<Vec<AmrSim>> = RefCell::new((0..SLOTS).map(|_| AmrSim::new()).collect());
+}
+
+/// Runs `f` on copy `slot` (clamped to the last copy) of a sandbox.
+fn with_slot<T: 'static, R>(
+    key: &'static std::thread::LocalKey<RefCell<Vec<T>>>,
+    slot: u32,
+    f: impl FnOnce(&mut T) -> R,
+) -> R {
+    key.with(|v| {
+        let mut v = v.borrow_mut();
+        let i = (slot as usize).min(v.len() - 1);
+        f(&mut v[i])
+    })
 }
 
 fn write_io(vals: &[f64]) {
@@ -83,6 +99,9 @@ pub struct CartPoleSim {
     t: f64,
     acc: f64,
     balanced_s: f64,
+    /// time at which the pole had first stayed upright for a second [s] (NaN until then)
+    upright_at: f64,
+    u_sq: f64,
 }
 
 /// Half length of the cart track [m].
@@ -102,6 +121,8 @@ impl CartPoleSim {
             t: 0.0,
             acc: 0.0,
             balanced_s: 0.0,
+            upright_at: f64::NAN,
+            u_sq: 0.0,
         }
     }
 
@@ -130,8 +151,12 @@ impl CartPoleSim {
             }
             self.x = xn;
             self.t += CP_DT;
+            self.u_sq += u_ctrl * u_ctrl * CP_DT;
             if wrap(self.x[2]).abs() < 0.2 {
                 self.balanced_s += CP_DT;
+                if self.balanced_s >= 1.0 && self.upright_at.is_nan() {
+                    self.upright_at = self.t - self.balanced_s;
+                }
             } else {
                 self.balanced_s = 0.0;
             }
@@ -151,31 +176,32 @@ impl CartPoleSim {
             self.balanced_s,
             self.model.pole_length_m,
             self.model.energy(&self.x),
+            self.upright_at,
+            (self.u_sq / self.t.max(1e-9)).sqrt(),
         ]);
     }
 }
 
 /// Resets the cart-pole (`start`: 0 hanging, 1 near upright).
 #[no_mangle]
-pub extern "C" fn cp_reset(start: u32) {
-    CP.with(|s| {
-        *s.borrow_mut() = CartPoleSim::new(start);
-        s.borrow().publish();
+pub extern "C" fn cp_reset(slot: u32, start: u32) {
+    with_slot(&CP, slot, |s| {
+        *s = CartPoleSim::new(start);
+        s.publish();
     });
 }
 
 /// Adds `dthd` [rad/s] to the pole's angular velocity.
 #[no_mangle]
-pub extern "C" fn cp_kick(dthd: f64) {
-    CP.with(|s| s.borrow_mut().x[3] += dthd);
+pub extern "C" fn cp_kick(slot: u32, dthd: f64) {
+    with_slot(&CP, slot, |s| s.x[3] += dthd);
 }
 
 /// Steps the cart-pole and writes
-/// `[p, p_dot, theta, theta_dot, u, balancing, t, upright_s, pole_len, energy]`.
+/// `[p, p_dot, theta, theta_dot, u, balancing, t, upright_s, pole_len, energy, upright_at, rms_u]`.
 #[no_mangle]
-pub extern "C" fn cp_step(mode: u32, push_n: f64, frame_s: f64) {
-    CP.with(|s| {
-        let mut s = s.borrow_mut();
+pub extern "C" fn cp_step(slot: u32, mode: u32, push_n: f64, frame_s: f64) {
+    with_slot(&CP, slot, |s| {
         s.advance(mode, push_n, frame_s);
         s.publish();
     });
@@ -235,6 +261,9 @@ pub struct DroneSim {
     acc: f64,
     gust: [f64; 2],
     crashed: bool,
+    err_sq: f64,
+    err_max: f64,
+    thrust_int: f64,
 }
 
 /// Drone world width and height [m].
@@ -279,7 +308,15 @@ impl DroneSim {
             acc: 0.0,
             gust: [0.0; 2],
             crashed: false,
+            err_sq: 0.0,
+            err_max: 0.0,
+            thrust_int: 0.0,
         }
+    }
+
+    /// Sets the target position [m], kept inside the world.
+    pub fn set_target(&mut self, x: f64, z: f64) {
+        self.target = [x.clamp(0.3, DR_WORLD[0] - 0.3), z.clamp(0.3, DR_WORLD[1] - 0.3)];
     }
 
     /// Advances by `frame_s`. `mode`: 0 cascaded PID, 1 LQR, 2 LTV-MPC; `wind_n` is a steady side force.
@@ -345,6 +382,10 @@ impl DroneSim {
             xn[1] = xn[1].min(DR_WORLD[1] + 1.0);
             self.x = xn;
             self.t += DR_DT;
+            let e = (self.x[0] - self.chaser.p[0]).hypot(self.x[1] - self.chaser.p[1]);
+            self.err_sq += e * e * DR_DT;
+            self.err_max = self.err_max.max(e);
+            self.thrust_int += (self.u[0] + self.u[1]) * DR_DT;
         }
     }
 
@@ -365,6 +406,9 @@ impl DroneSim {
             self.t,
             if self.crashed { 1.0 } else { 0.0 },
             self.gust[0],
+            (self.err_sq / self.t.max(1e-9)).sqrt(),
+            self.err_max,
+            self.thrust_int,
         ];
         let pred: Vec<f64> = if mode == 2 {
             self.mpc.predicted.iter().flat_map(|p| [p[0], p[1]]).collect()
@@ -385,31 +429,31 @@ impl Default for DroneSim {
 
 /// Resets the drone to a hover.
 #[no_mangle]
-pub extern "C" fn dr_reset() {
-    DR.with(|s| {
-        *s.borrow_mut() = DroneSim::new();
-        s.borrow().publish(0);
+pub extern "C" fn dr_reset(slot: u32) {
+    with_slot(&DR, slot, |s| {
+        *s = DroneSim::new();
+        s.publish(0);
     });
 }
 
 /// Sets the target position [m].
 #[no_mangle]
-pub extern "C" fn dr_target(x: f64, z: f64) {
-    DR.with(|s| s.borrow_mut().target = [x.clamp(0.3, DR_WORLD[0] - 0.3), z.clamp(0.3, DR_WORLD[1] - 0.3)]);
+pub extern "C" fn dr_target(slot: u32, x: f64, z: f64) {
+    with_slot(&DR, slot, |s| s.set_target(x, z));
 }
 
 /// Hits the drone with a decaying gust force [N].
 #[no_mangle]
-pub extern "C" fn dr_gust(fx: f64, fz: f64) {
-    DR.with(|s| s.borrow_mut().gust = [fx, fz]);
+pub extern "C" fn dr_gust(slot: u32, fx: f64, fz: f64) {
+    with_slot(&DR, slot, |s| s.gust = [fx, fz]);
 }
 
 /// Steps the drone and writes
-/// `[x, z, theta, vx, vz, theta_dot, f_l, f_r, ref_x, ref_z, target_x, target_z, t, crashed, gust, n_pred, pred..]`.
+/// `[x, z, theta, vx, vz, theta_dot, f_l, f_r, ref_x, ref_z, target_x, target_z, t, crashed, gust,
+/// rms_err, max_err, thrust_impulse, n_pred, pred..]`.
 #[no_mangle]
-pub extern "C" fn dr_step(mode: u32, wind_n: f64, frame_s: f64) {
-    DR.with(|s| {
-        let mut s = s.borrow_mut();
+pub extern "C" fn dr_step(slot: u32, mode: u32, wind_n: f64, frame_s: f64) {
+    with_slot(&DR, slot, |s| {
         s.advance(mode, wind_n, frame_s);
         s.publish(mode);
     });
@@ -430,6 +474,10 @@ pub struct ArmSim {
     reachable: bool,
     t: f64,
     acc: f64,
+    /// tracking error since the last target: integral of squared error, duration, maximum
+    err_sq: f64,
+    err_t: f64,
+    err_max: f64,
 }
 
 const ARM_DT: f64 = 0.002;
@@ -452,6 +500,9 @@ impl ArmSim {
             reachable: true,
             t: 0.0,
             acc: 0.0,
+            err_sq: 0.0,
+            err_t: 0.0,
+            err_max: 0.0,
         }
     }
 
@@ -474,6 +525,9 @@ impl ArmSim {
         self.goal_q = q.clone();
         self.traj = Some(JointTrajectory::new(vec![from, q], 1.5, 3.0));
         self.traj_t = 0.0;
+        self.err_sq = 0.0;
+        self.err_t = 0.0;
+        self.err_max = 0.0;
         self.reachable
     }
 
@@ -500,6 +554,11 @@ impl ArmSim {
             self.x = step(&self.plant, &self.x, &self.tau, ARM_DT);
             self.traj_t += ARM_DT;
             self.t += ARM_DT;
+            let l = &self.nominal.link_lengths_m;
+            let e = fk(l, &self.q())[3].dist(fk(l, &qr)[3]);
+            self.err_sq += e * e * ARM_DT;
+            self.err_t += ARM_DT;
+            self.err_max = self.err_max.max(e);
         }
     }
 
@@ -529,6 +588,9 @@ impl ArmSim {
             self.plant.torque_max_nm[0],
             self.plant.torque_max_nm[1],
             self.plant.torque_max_nm[2],
+            (self.err_sq / self.err_t.max(1e-9)).sqrt(),
+            self.err_max,
+            ee.dist(Vec2::new(self.target[0], self.target[1])),
         ]);
     }
 }
@@ -589,25 +651,25 @@ pub fn ik(l: &[f64], q0: &[f64], target: [f64; 2]) -> (Vec<f64>, f64) {
 
 /// Resets the arm.
 #[no_mangle]
-pub extern "C" fn arm_reset() {
-    ARM.with(|s| {
-        *s.borrow_mut() = ArmSim::new();
-        s.borrow().publish();
+pub extern "C" fn arm_reset(slot: u32) {
+    with_slot(&ARM, slot, |s| {
+        *s = ArmSim::new();
+        s.publish();
     });
 }
 
 /// Sets an end-effector target [m]; returns 1 when it is reachable.
 #[no_mangle]
-pub extern "C" fn arm_target(x: f64, y: f64) -> u32 {
-    ARM.with(|s| s.borrow_mut().set_target(x, y) as u32)
+pub extern "C" fn arm_target(slot: u32, x: f64, y: f64) -> u32 {
+    with_slot(&ARM, slot, |s| s.set_target(x, y) as u32)
 }
 
 /// Steps the arm and writes
-/// `[q1, q2, q3, tau1, tau2, tau3, qr1, qr2, qr3, ee_err, target_x, target_y, reachable, t, tau_max1..3]`.
+/// `[q1, q2, q3, tau1, tau2, tau3, qr1, qr2, qr3, ee_err, target_x, target_y, reachable, t, tau_max1..3,
+/// rms_err, max_err, dist_to_target]`.
 #[no_mangle]
-pub extern "C" fn arm_step(law: u32, payload_kg: f64, frame_s: f64) {
-    ARM.with(|s| {
-        let mut s = s.borrow_mut();
+pub extern "C" fn arm_step(slot: u32, law: u32, payload_kg: f64, frame_s: f64) {
+    with_slot(&ARM, slot, |s| {
         s.advance(law, payload_kg, frame_s);
         s.publish();
     });
@@ -631,6 +693,8 @@ pub struct AmrSim {
     cte_sq: f64,
     cte_n: f64,
     last_mode: u32,
+    /// path time when the robot first came to rest at the goal [s] (NaN until then)
+    finish_t: f64,
 }
 
 /// AMR world width and height [m].
@@ -661,6 +725,7 @@ impl AmrSim {
             cte_sq: 0.0,
             cte_n: 0.0,
             last_mode: u32::MAX,
+            finish_t: f64::NAN,
         }
     }
 
@@ -701,6 +766,7 @@ impl AmrSim {
         self.path_t = 0.0;
         self.cte_sq = 0.0;
         self.cte_n = 0.0;
+        self.finish_t = f64::NAN;
         self.reference.len()
     }
 
@@ -782,6 +848,11 @@ impl AmrSim {
                     self.cte_sq += self.cte * self.cte;
                     self.cte_n += 1.0;
                 }
+                let end = self.reference.last().unwrap().p;
+                let at_goal = (self.x[0] - end.x).hypot(self.x[1] - end.y) < 0.1 && self.x[3].abs() < 0.05;
+                if self.finish_t.is_nan() && self.path_t > 0.5 && at_goal {
+                    self.finish_t = self.path_t;
+                }
             }
         }
     }
@@ -800,7 +871,18 @@ impl AmrSim {
             0.0
         };
         let mut out = vec![
-            self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], rx, ry, self.cte, rms, done, self.t,
+            self.x[0],
+            self.x[1],
+            self.x[2],
+            self.x[3],
+            self.x[4],
+            rx,
+            ry,
+            self.cte,
+            rms,
+            done,
+            self.t,
+            self.finish_t,
         ];
         let pred: Vec<f64> = if mode == 3 && !self.reference.is_empty() {
             self.mpc.predicted.iter().flat_map(|p| [p[0], p[1]]).collect()
@@ -821,10 +903,10 @@ impl Default for AmrSim {
 
 /// Resets the AMR and clears its path.
 #[no_mangle]
-pub extern "C" fn amr_reset() {
-    AMR.with(|s| {
-        *s.borrow_mut() = AmrSim::new();
-        s.borrow().publish(0);
+pub extern "C" fn amr_reset(slot: u32) {
+    with_slot(&AMR, slot, |s| {
+        *s = AmrSim::new();
+        s.publish(0);
     });
 }
 
@@ -832,11 +914,10 @@ pub extern "C" fn amr_reset() {
 /// robot's position through them, and writes the reference polyline
 /// `[x0, y0, x1, y1, ..]` back (every few samples). Returns the number of points written.
 #[no_mangle]
-pub extern "C" fn amr_path(n: u32, v_max: f64) -> u32 {
+pub extern "C" fn amr_path(slot: u32, n: u32, v_max: f64) -> u32 {
     let raw = read_io(2 * n as usize);
     let pts: Vec<[f64; 2]> = raw.chunks(2).map(|c| [c[0], c[1]]).collect();
-    AMR.with(|s| {
-        let mut s = s.borrow_mut();
+    with_slot(&AMR, slot, |s| {
         if s.set_path(&pts, v_max) == 0 {
             return 0;
         }
@@ -854,11 +935,10 @@ pub extern "C" fn amr_path(n: u32, v_max: f64) -> u32 {
 }
 
 /// Steps the AMR and writes
-/// `[x, y, theta, v, w, ref_x, ref_y, cte, rms_cte, done, t, n_pred, pred..]`.
+/// `[x, y, theta, v, w, ref_x, ref_y, cte, rms_cte, done, t, finish_t, n_pred, pred..]`.
 #[no_mangle]
-pub extern "C" fn amr_step(mode: u32, frame_s: f64) {
-    AMR.with(|s| {
-        let mut s = s.borrow_mut();
+pub extern "C" fn amr_step(slot: u32, mode: u32, frame_s: f64) {
+    with_slot(&AMR, slot, |s| {
         s.advance(mode, frame_s);
         s.publish(mode);
     });
@@ -867,6 +947,56 @@ pub extern "C" fn amr_step(mode: u32, frame_s: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_run_independently_through_the_exports() {
+        // Slot 0 uses energy swing-up, slot 1 saturated LQR; both see the same frames.
+        for slot in 0..2 {
+            cp_reset(slot, 0);
+        }
+        let mut last = [[0.0; 12]; 2];
+        for _ in 0..(10.0 * 60.0) as usize {
+            for slot in 0..2u32 {
+                cp_step(slot, slot, 0.0, 1.0 / 60.0);
+                last[slot as usize].copy_from_slice(&read_io(12));
+            }
+        }
+        assert!(
+            last[0][2].abs() < 0.1 && last[0][10].is_finite(),
+            "swing-up: {:?}",
+            last[0]
+        );
+        assert!(last[1][10].is_finite(), "LQR only: {:?}", last[1]);
+        // Saturated LQR also gets up, but later and with more force.
+        assert!(last[0][10] < last[1][10] && last[0][11] < last[1][11]);
+        // Out-of-range slots fall back to the last copy instead of panicking.
+        cp_kick(7, 1.0);
+    }
+
+    #[test]
+    fn comparison_metrics_separate_the_controllers() {
+        // Returns (rms tracking error, final distance to target) after 3 s.
+        let run = |law: u32, payload: f64| {
+            let mut s = ArmSim::new();
+            s.set_target(1.2, -0.8);
+            for _ in 0..(3.0 * 60.0) as usize {
+                s.advance(law, payload, 1.0 / 60.0);
+            }
+            let ee = fk(&s.nominal.link_lengths_m, &s.q())[3];
+            ((s.err_sq / s.err_t).sqrt(), ee.dist(Vec2::new(1.2, -0.8)))
+        };
+        // With the model right, computed torque tracks best; with an unknown
+        // 3 kg payload its model-scaled gains leave the largest sag.
+        assert!(run(2, 0.0).0 < run(1, 0.0).0 && run(1, 0.0).0 < run(0, 0.0).0);
+        assert!(run(2, 3.0).1 > run(1, 3.0).1, "{:?} vs {:?}", run(2, 3.0), run(1, 3.0));
+
+        let mut s = AmrSim::new();
+        s.set_path(&[[5.0, 6.0], [9.0, 3.0]], 1.0);
+        for _ in 0..(20.0 * 60.0) as usize {
+            s.advance(0, 1.0 / 60.0);
+        }
+        assert!(s.finish_t.is_finite() && s.finish_t < 20.0, "finish {}", s.finish_t);
+    }
 
     #[test]
     fn cartpole_swings_up_in_the_browser_loop() {

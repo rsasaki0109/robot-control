@@ -31,14 +31,27 @@
   </section>
 
   <aside class="panel">
+    <label class="switch">
+      <input type="checkbox" id="compare">
+      <span class="track" aria-hidden="true"></span>
+      <span><b>比較モード</b> <small>2つの制御則を同じ条件で並べて走らせる</small></span>
+    </label>
     <!-- cart-pole -->
     <div class="pane" data-pane="cartpole">
       <h2>倒立振子 <small>Cart-pole</small></h2>
-      <label>制御則 / Controller</label>
+      <label><span><span class="chip a">A</span>制御則 / Controller</span></label>
       <div class="seg" id="cp-mode">
         <button data-v="0" class="on">Swing-up + LQR</button>
         <button data-v="1">LQR only</button>
         <button data-v="2">手動 Manual</button>
+      </div>
+      <div class="b-only">
+        <label><span><span class="chip b">B</span>比較する制御則 / Compare with</span></label>
+        <div class="seg b" id="cp-mode-b">
+        <button data-v="0">Swing-up + LQR</button>
+        <button data-v="1" class="on">LQR only</button>
+        <button data-v="2">手動 Manual</button>
+        </div>
       </div>
       <div class="btns">
         <button id="cp-down">↓ ぶら下げて開始</button>
@@ -50,18 +63,26 @@
         <button data-push="-1">◀ 押す</button>
         <button data-push="1">押す ▶</button>
       </div>
-      <dl class="stats" id="cp-stats"></dl>
-      <p class="note">Energy shaping (Åström–Furuta) で振り上げ、|θ| &lt; 0.35 rad で LQR に切替。LQR only は真下からは起き上がれません。</p>
+      <div class="stats" id="cp-stats"></div>
+      <p class="note">Energy shaping (Åström–Furuta) で振り上げ、|θ| &lt; 0.35 rad で LQR に切替。LQR only は入力が上限に張り付いたまま力任せに振り上げるため、時間も力も多くかかります。</p>
     </div>
 
     <!-- drone -->
     <div class="pane" data-pane="drone" hidden>
       <h2>ドローン <small>Planar quadrotor</small></h2>
-      <label>制御則 / Controller</label>
+      <label><span><span class="chip a">A</span>制御則 / Controller</span></label>
       <div class="seg" id="dr-mode">
         <button data-v="0" class="on">Cascaded PID</button>
         <button data-v="1">LQR</button>
         <button data-v="2">LTV-MPC</button>
+      </div>
+      <div class="b-only">
+        <label><span><span class="chip b">B</span>比較する制御則 / Compare with</span></label>
+        <div class="seg b" id="dr-mode-b">
+        <button data-v="0">Cascaded PID</button>
+        <button data-v="1">LQR</button>
+        <button data-v="2" class="on">LTV-MPC</button>
+        </div>
       </div>
       <label for="dr-wind">定常風 / Steady wind <output id="dr-wind-v">0.0 N</output></label>
       <input type="range" id="dr-wind" min="-4" max="4" step="0.1" value="0">
@@ -71,18 +92,26 @@
         <button id="dr-reset">リセット</button>
       </div>
       <p class="help">画面をクリック（ドラッグ）した位置へ飛びます。MPC では予測軌道（点線）も表示。</p>
-      <dl class="stats" id="dr-stats"></dl>
+      <div class="stats" id="dr-stats"></div>
       <p class="note">左右2ロータの推力 [0, 12] N。目標は速度・加速度制限付きの参照フィルタで平滑化し、微分平坦性からフィードフォワードを作っています。</p>
     </div>
 
     <!-- arm -->
     <div class="pane" data-pane="arm" hidden>
       <h2>アーム <small>3-link planar arm</small></h2>
-      <label>制御則 / Controller</label>
+      <label><span><span class="chip a">A</span>制御則 / Controller</span></label>
       <div class="seg" id="arm-mode">
         <button data-v="0">PD</button>
         <button data-v="1">PD + 重力補償</button>
         <button data-v="2" class="on">Computed torque</button>
+      </div>
+      <div class="b-only">
+        <label><span><span class="chip b">B</span>比較する制御則 / Compare with</span></label>
+        <div class="seg b" id="arm-mode-b">
+        <button data-v="0" class="on">PD</button>
+        <button data-v="1">PD + 重力補償</button>
+        <button data-v="2">Computed torque</button>
+        </div>
       </div>
       <label for="arm-payload">未知のペイロード / Unknown payload <output id="arm-payload-v">0.0 kg</output></label>
       <input type="range" id="arm-payload" min="0" max="6" step="0.1" value="0">
@@ -90,19 +119,28 @@
         <button id="arm-reset">リセット</button>
       </div>
       <p class="help">クリックした点へ手先を動かします（逆運動学 → 関節空間の台形軌道）。ペイロードは制御器のモデルに入っていないので、モデル誤差への強さを比べられます。</p>
-      <dl class="stats" id="arm-stats"></dl>
+      <div class="stats" id="arm-stats"></div>
       <p class="note">トルク上限 120 / 60 / 25 N·m。バーは各関節トルクの使用率です。</p>
     </div>
 
     <!-- AMR -->
     <div class="pane" data-pane="amr" hidden>
       <h2>AMR <small>Differential drive</small></h2>
-      <label>制御則 / Controller</label>
+      <label><span><span class="chip a">A</span>制御則 / Controller</span></label>
       <div class="seg" id="amr-mode">
         <button data-v="0" class="on">Pure pursuit</button>
         <button data-v="1">Kanayama</button>
         <button data-v="2">LQR</button>
         <button data-v="3">LTV-MPC</button>
+      </div>
+      <div class="b-only">
+        <label><span><span class="chip b">B</span>比較する制御則 / Compare with</span></label>
+        <div class="seg b" id="amr-mode-b">
+        <button data-v="0">Pure pursuit</button>
+        <button data-v="1">Kanayama</button>
+        <button data-v="2">LQR</button>
+        <button data-v="3" class="on">LTV-MPC</button>
+        </div>
       </div>
       <label for="amr-v">最高速度 / Max speed <output id="amr-v-v">1.2 m/s</output></label>
       <input type="range" id="amr-v" min="0.3" max="1.5" step="0.1" value="1.2">
@@ -110,8 +148,8 @@
         <button id="amr-retry">↻ 同じ経路で再走</button>
         <button id="amr-reset">リセット</button>
       </div>
-      <p class="help">ドラッグで経路を描くと、ロボットの現在位置からスプライン＋速度プロファイルを生成して追従します。急カーブや折り返しで制御則の差が出ます。</p>
-      <dl class="stats" id="amr-stats"></dl>
+      <p class="help">ドラッグで経路を描くと、ロボットの現在位置からスプライン＋速度プロファイルを生成して追従します。急カーブや折り返しで制御則の差が出ます。比較モードでは、経路を描くたびに2台ともスタート地点に戻して同時に走らせます。</p>
+      <div class="stats" id="amr-stats"></div>
       <p class="note">ユニサイクル（速度・角速度に一次遅れ）。灰色＝参照経路、オレンジ点＝その時刻の参照位置。</p>
     </div>
 
